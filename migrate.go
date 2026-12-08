@@ -2,6 +2,7 @@ package gowk
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -28,7 +29,10 @@ type migrationSource struct {
 	dir  string
 }
 
-var migrationSources []migrationSource
+var (
+	migrationSources       []migrationSource
+	sqliteMigrationSources []migrationSource
+)
 
 // AddMigrations 注册一个迁移来源。fsys 通常是业务项目用 //go:embed 嵌入的 embed.FS，
 // dir 是其中存放 NNNN_name.sql 的目录（embed 当前目录传 "."）。
@@ -42,8 +46,22 @@ func AddMigrations(fsys fs.FS, dir string) {
 	migrationSources = append(migrationSources, migrationSource{fsys: fsys, dir: dir})
 }
 
+// AddSQLiteMigrations 注册 SQLite 迁移来源，用法与 AddMigrations 一致。
+func AddSQLiteMigrations(fsys fs.FS, dir string) {
+	sqliteMigrationSources = append(sqliteMigrationSources, migrationSource{fsys: fsys, dir: dir})
+}
+
 // hasMigrations 报告是否注册过迁移来源。
-func hasMigrations() bool { return len(migrationSources) > 0 }
+func hasMigrations() bool {
+	return len(migrationSources) > 0 || len(sqliteMigrationSources) > 0
+}
+
+func hasMigrationsFor(kind DBKind) bool {
+	if kind == DBKindSQLite {
+		return len(sqliteMigrationSources) > 0
+	}
+	return len(migrationSources) > 0
+}
 
 type migration struct {
 	version int64
@@ -51,11 +69,19 @@ type migration struct {
 	sql     string
 }
 
-// loadMigrations 读取所有已注册来源里的迁移文件，按版本号升序返回，版本号重复时报错。
 func loadMigrations() ([]migration, error) {
+	return loadMigrationsFrom(migrationSources)
+}
+
+func loadSQLiteMigrations() ([]migration, error) {
+	return loadMigrationsFrom(sqliteMigrationSources)
+}
+
+// loadMigrationsFrom 读取给定来源里的迁移文件，按版本号升序返回，版本号重复时报错。
+func loadMigrationsFrom(sources []migrationSource) ([]migration, error) {
 	var all []migration
 	seen := make(map[int64]string)
-	for _, src := range migrationSources {
+	for _, src := range sources {
 		entries, err := fs.ReadDir(src.fsys, src.dir)
 		if err != nil {
 			return nil, fmt.Errorf("read migrations dir %q: %w", src.dir, err)
@@ -106,15 +132,31 @@ func parseMigrationName(filename string) (int64, string, error) {
 	return v, name, nil
 }
 
-// runMigrations 执行所有未应用的迁移。流程：建独立连接 → advisory lock → 建版本表 →
-// 逐个在事务内执行未应用迁移并记录版本。无注册来源时直接返回 nil。
+// runMigrations 按当前驱动执行迁移：PostgreSQL 走 advisory lock + 独立连接，
+// SQLite 走 BEGIN IMMEDIATE。对应驱动没有注册迁移来源时直接返回 nil。
 func runMigrations(ctx context.Context) error {
-	if !hasMigrations() {
+	switch DBKind(dbDriver) {
+	case DBKindPostgres:
+		return runPostgresMigrations(ctx)
+	case DBKindSQLite:
+		return runSQLiteMigrations(ctx)
+	case DBKindNone:
+		if hasMigrations() {
+			return errors.New("migrations registered but database is disabled (DATABASE_ENABLED=false or DATABASE_DRIVER=none)")
+		}
 		return nil
+	default:
+		return fmt.Errorf("invalid DATABASE_DRIVER=%q", dbDriver)
 	}
-	// 注册了迁移却关闭 PostgreSQL 属于自相矛盾的配置，直接报错。
-	if !pgEnabled {
-		return errors.New("migrations registered but DATABASE_ENABLED is false")
+}
+
+func runPostgresMigrations(ctx context.Context) error {
+	if !hasMigrationsFor(DBKindPostgres) {
+		// 只注册了 SQLite 迁移却跑在 postgres 上时，迁移会被静默跳过，表结构不会创建。
+		if len(sqliteMigrationSources) > 0 {
+			slog.Warn("当前驱动为 postgres，但只注册了 SQLite 迁移（AddSQLiteMigrations），未执行任何迁移")
+		}
+		return nil
 	}
 	if databaseDsn == "" {
 		return errors.New("migrations registered but DATABASE_DSN is empty")
@@ -169,6 +211,98 @@ func runMigrations(ctx context.Context) error {
 		slog.Info("数据库迁移完成", "applied", pending, "total", len(migs))
 	}
 	return nil
+}
+
+// runSQLiteMigrations 使用 BEGIN IMMEDIATE 串行执行 SQLite 迁移。
+// 迁移来源由 AddSQLiteMigrations 单独注册，PG 来源不会被误用。
+func runSQLiteMigrations(ctx context.Context) error {
+	if !hasMigrationsFor(DBKindSQLite) {
+		// 只注册了 PostgreSQL 迁移却跑在 sqlite 上时，迁移会被静默跳过，表结构不会创建。
+		if len(migrationSources) > 0 {
+			slog.Warn("当前驱动为 sqlite，但只注册了 PostgreSQL 迁移（AddMigrations），未执行任何迁移；请改用 AddSQLiteMigrations")
+		}
+		return nil
+	}
+	migs, err := loadSQLiteMigrations()
+	if err != nil {
+		return err
+	}
+	if len(migs) == 0 {
+		return nil
+	}
+	db := SQLite(ctx)
+	if db == nil {
+		return errors.New("sqlite unavailable for migrations")
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("begin sqlite migration: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+				slog.Warn("SQLite 迁移回滚失败", "err", err)
+			}
+		}
+	}()
+
+	if _, err := conn.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+migrationsTable+
+		" (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')))"); err != nil {
+		return fmt.Errorf("create sqlite migrations table: %w", err)
+	}
+	applied, err := loadSQLiteAppliedVersions(ctx, conn)
+	if err != nil {
+		return err
+	}
+
+	pending := 0
+	for _, m := range migs {
+		if applied[m.version] {
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, m.sql); err != nil {
+			return fmt.Errorf("apply sqlite migration %04d_%s: %w", m.version, m.name, err)
+		}
+		if _, err := conn.ExecContext(ctx,
+			"INSERT INTO "+migrationsTable+" (version, name) VALUES (?, ?)", m.version, m.name); err != nil {
+			return err
+		}
+		pending++
+		slog.Info("SQLite 迁移已应用", "version", m.version, "name", m.name)
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return fmt.Errorf("commit sqlite migration: %w", err)
+	}
+	committed = true
+	if pending == 0 {
+		slog.Info("SQLite 迁移：无待应用项", "total", len(migs))
+	} else {
+		slog.Info("SQLite 迁移完成", "applied", pending, "total", len(migs))
+	}
+	return nil
+}
+
+func loadSQLiteAppliedVersions(ctx context.Context, conn *sql.Conn) (map[int64]bool, error) {
+	rows, err := conn.QueryContext(ctx, "SELECT version FROM "+migrationsTable)
+	if err != nil {
+		return nil, fmt.Errorf("query applied sqlite migrations: %w", err)
+	}
+	defer rows.Close()
+	applied := make(map[int64]bool)
+	for rows.Next() {
+		var v int64
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		applied[v] = true
+	}
+	return applied, rows.Err()
 }
 
 // applyMigration 在单个事务里执行迁移 SQL 并记录版本，任一步失败回滚。
@@ -249,9 +383,11 @@ func migrationStatus(ctx context.Context) int {
 		slog.Info("未注册任何迁移来源")
 		return 0
 	}
-	if !pgEnabled || databaseDsn == "" {
-		slog.Error("PostgreSQL 未启用或 DATABASE_DSN 为空，无法查询迁移状态",
-			"DATABASE_ENABLED", pgEnabled)
+	if DBKind(dbDriver) == DBKindSQLite {
+		return sqliteMigrationStatus(ctx)
+	}
+	if DBKind(dbDriver) != DBKindPostgres || databaseDsn == "" {
+		slog.Error("当前驱动不是 postgres 或 DATABASE_DSN 为空，无法查询迁移状态", "driver", dbDriver)
 		return 1
 	}
 	migs, err := loadMigrations()
@@ -276,6 +412,57 @@ func migrationStatus(ctx context.Context) int {
 		slog.Error("读取已应用版本失败", "err", err)
 		return 1
 	}
+	printMigrationStatus(migs, applied)
+	return 0
+}
+
+func sqliteMigrationStatus(ctx context.Context) int {
+	if !hasMigrationsFor(DBKindSQLite) {
+		slog.Info("未注册 SQLite 迁移来源")
+		return 0
+	}
+	migs, err := loadSQLiteMigrations()
+	if err != nil {
+		slog.Error("加载 SQLite 迁移失败", "err", err)
+		return 1
+	}
+	db := SQLite(ctx)
+	if db == nil {
+		slog.Error("SQLite 不可用，无法查询迁移状态")
+		return 1
+	}
+	if _, err := db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+migrationsTable+
+		" (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')))"); err != nil {
+		slog.Error("创建 SQLite 迁移表失败", "err", err)
+		return 1
+	}
+	applied, err := loadSQLiteAppliedVersionsFromDB(ctx, db)
+	if err != nil {
+		slog.Error("读取 SQLite 已应用版本失败", "err", err)
+		return 1
+	}
+	printMigrationStatus(migs, applied)
+	return 0
+}
+
+func loadSQLiteAppliedVersionsFromDB(ctx context.Context, db *sql.DB) (map[int64]bool, error) {
+	rows, err := db.QueryContext(ctx, "SELECT version FROM "+migrationsTable)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	applied := make(map[int64]bool)
+	for rows.Next() {
+		var v int64
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		applied[v] = true
+	}
+	return applied, rows.Err()
+}
+
+func printMigrationStatus(migs []migration, applied map[int64]bool) {
 	for _, m := range migs {
 		state := "pending"
 		if applied[m.version] {
@@ -283,5 +470,4 @@ func migrationStatus(ctx context.Context) int {
 		}
 		slog.Info("迁移状态", "version", m.version, "name", m.name, "state", state)
 	}
-	return 0
 }

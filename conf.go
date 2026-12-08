@@ -8,16 +8,25 @@ import (
 )
 
 var (
-	baseURL       = getEnv("BASE_URL", "http://localhost:3030")
-	databaseDsn   = getEnv("DATABASE_DSN", "")
-	redisAddr     = getEnv("REDIS_ADDR", "")
-	redisPassword = getEnv("REDIS_PASSWORD", "")
-	redisDB       = mustAtoi(getEnv("REDIS_DB", "0"))
+	baseURL        = getEnv("BASE_URL", "http://localhost:3030")
+	databaseDsn    = getEnv("DATABASE_DSN", "")
+	databaseDriver = getEnv("DATABASE_DRIVER", "")
+	sqlitePath     = getEnv("SQLITE_PATH", "./data/sqlite.db")
+	// sqliteReadConns 是 SQLite 读池连接数。SQLite 只有单写者，写由单连接串行，
+	// 读并发完全取决于这里；设置过大只会白占 fd，一般 4~16 足够。
+	sqliteReadConns = getEnvInt("SQLITE_READ_CONNS", 8)
+	redisAddr       = getEnv("REDIS_ADDR", "")
+	redisPassword   = getEnv("REDIS_PASSWORD", "")
+	redisDB         = mustAtoi(getEnv("REDIS_DB", "0"))
 
-	// pgEnabled 来自 DATABASE_ENABLED，默认 true（严格模式）：必须配置 DATABASE_DSN
-	// 且在启动期内连接成功，否则进程不启动。只有显式设为 false 才允许在没有
-	// PostgreSQL 的情况下运行，此时 Postgres(ctx) 恒为 nil。
-	pgEnabled = getEnvBool("DATABASE_ENABLED", true)
+	// dbEnabled 来自 DATABASE_ENABLED，默认 true。显式设为 false 时完全禁用数据库，
+	// Postgres(ctx) / SQLite(ctx) 恒为 nil。
+	dbEnabled = getEnvBool("DATABASE_ENABLED", true)
+
+	// dbDriver 是最终生效的数据库类型：postgres / sqlite / none。
+	// 规则：DATABASE_DRIVER 显式指定优先；未指定时按 DATABASE_DSN 是否为空自动判断
+	// （有 DSN 走 PostgreSQL，无 DSN 走 SQLite）；DATABASE_ENABLED=false 强制 none。
+	dbDriver = resolveDBDriver(databaseDriver, databaseDsn, dbEnabled)
 
 	// cookieSecure 决定浏览器会话 cookie（oidc_jwt）是否带 Secure 标记。
 	// COOKIE_SECURE 优先；未设置时按 BASE_URL 的协议推导——http 部署下必须为
@@ -48,6 +57,36 @@ var (
 	grpcServerAddr = getEnv("GRPC_SERVER_ADDR", "")
 )
 
+// resolveDBDriver 归一化 DATABASE_DRIVER 并推导最终数据库类型。
+func resolveDBDriver(explicit, dsn string, enabled bool) DBKind {
+	if !enabled {
+		return DBKindNone
+	}
+	switch strings.ToLower(strings.TrimSpace(explicit)) {
+	case "":
+		if dsn != "" {
+			return DBKindPostgres
+		}
+		return DBKindSQLite
+	case "postgres", "postgresql", "pg":
+		return DBKindPostgres
+	case "sqlite", "sqlite3":
+		return DBKindSQLite
+	case "none", "off", "disabled":
+		return DBKindNone
+	default:
+		return DBKind("invalid")
+	}
+}
+
+// DatabaseDriver 返回当前生效的数据库类型（postgres / sqlite / none）。
+func DatabaseDriver() string { return string(dbDriver) }
+
+// HasDatabase 报告是否启用了可用的数据库后端。
+func HasDatabase() bool {
+	return dbDriver == DBKindPostgres || dbDriver == DBKindSQLite
+}
+
 func getEnv(key, defaultValue string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
@@ -70,6 +109,16 @@ func getEnvBool(key string, defaultValue bool) bool {
 	if v := os.Getenv(key); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			return b
+		}
+	}
+	return defaultValue
+}
+
+// getEnvInt 读取正整数，未设置、无法解析或 <= 0 时用默认值。
+func getEnvInt(key string, defaultValue int) int {
+	if v := os.Getenv(key); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
 		}
 	}
 	return defaultValue

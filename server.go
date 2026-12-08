@@ -2,6 +2,7 @@ package gowk
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -31,11 +32,10 @@ func Run(config *ServerConfig) {
 		}
 	}
 
-	// PostgreSQL 是默认强制依赖：未显式关掉 DATABASE_ENABLED 就必须配置 DATABASE_DSN
-	// 且连接成功，否则进程不启动。建池放在迁移之前，保证迁移和对外服务都跑在
-	// 一个已就绪的连接池上。
-	if err := InitPostgres(); err != nil {
-		slog.Error("PostgreSQL 初始化失败，进程退出", "err", err)
+	// 按 DATABASE_DRIVER / DATABASE_DSN 选后端并同步初始化。建池放在迁移之前，
+	// 保证迁移和对外服务都跑在一个已就绪的连接池上。
+	if err := InitDatabase(); err != nil {
+		slog.Error("数据库初始化失败，进程退出", "err", err)
 		os.Exit(1)
 	}
 
@@ -62,7 +62,7 @@ func Run(config *ServerConfig) {
 		if err := httpServer.ServerRun(); err != nil {
 			slog.Error("HTTP 启动失败，进程退出", "err", err)
 			// 监听都没成功，无需 Shutdown HTTP；顺手清理已触发的依赖初始化。
-			closePostgres()
+			closeDatabase()
 			closeRedis()
 			os.Exit(1)
 		}
@@ -76,7 +76,7 @@ func Run(config *ServerConfig) {
 			if httpServer != nil {
 				httpServer.ServerStop()
 			}
-			closePostgres()
+			closeDatabase()
 			closeRedis()
 			os.Exit(1)
 		}
@@ -98,7 +98,7 @@ func Run(config *ServerConfig) {
 		slog.Info("HTTP server stopped")
 	}
 
-	closePostgres()
+	closeDatabase()
 	closeRedis()
 	slog.Info("All servers stopped")
 }
@@ -115,9 +115,32 @@ func RunBoth(engine *gin.Engine, grpcServer *GrpcServer) {
 	Run(&ServerConfig{HttpEngine: engine, GrpcServer: grpcServer})
 }
 
-// InitPostgres 同步初始化 Postgres 连接池：DATABASE_ENABLED 为 true（默认）时
-// 必须在 migrationConnectTimeout 内连上，否则返回错误；返回 nil 后 Postgres(ctx) 必定非 nil。
-// 仅在 DATABASE_ENABLED=false 时跳过，此时返回 nil 且 Postgres(ctx) 恒为 nil。
+// InitDatabase 按当前驱动初始化数据库。保留 InitPostgres 供老代码直接调用。
+func InitDatabase() error {
+	// 显式选了 sqlite/none 却又配了 DATABASE_DSN，属于容易误部署的配置，明确告警而不是静默忽略。
+	if dbDriver != DBKindPostgres && databaseDsn != "" {
+		slog.Warn("当前数据库驱动不是 postgres，已忽略配置的 DATABASE_DSN", "driver", dbDriver)
+	}
+	switch DBKind(dbDriver) {
+	case DBKindPostgres:
+		return InitPostgres()
+	case DBKindSQLite:
+		return InitSQLite()
+	case DBKindNone:
+		return nil
+	default:
+		return fmt.Errorf("无效的 DATABASE_DRIVER=%q（可选 postgres/sqlite/none）", dbDriver)
+	}
+}
+
+func closeDatabase() {
+	closePostgres()
+	closeSQLite()
+}
+
+// InitPostgres 同步初始化 Postgres 连接池。仅当最终驱动为 postgres 时才真正建池；
+// 必须在 migrationConnectTimeout 内连上，否则返回错误。非 postgres 模式下返回 nil
+// 且 Postgres(ctx) 恒为 nil。
 func InitPostgres() error {
 	pgInitOnce.Do(func() { pgInitErr = initPostgres() })
 	return pgInitErr
