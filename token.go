@@ -84,7 +84,10 @@ func CheckLogin(ctx *gin.Context) {
 		}
 	}
 
-	Response(ctx, http.StatusUnauthorized, nil, NewError("Authentication required"))
+	// 未带凭据、凭据无效、凭据过期都走这里：统一用 TokenError，让响应体里的
+	// code 与 HTTP 状态码一致（此前是 NewError 的 99，客户端没法按 code 分支）。
+	// 文案由调用方展示给终端用户，所以是中文，与其余错误体保持一种语言。
+	Response(ctx, http.StatusUnauthorized, nil, TokenError("未认证或登录状态已失效"))
 }
 
 func SetTokenHandler(handler TokenHandler) {

@@ -89,6 +89,9 @@ var (
 	ERR = NewErrorCode(-1, "错误")
 
 	NOT_FOUND = &ErrorCode{Status: 404, Code: 404, Msg: "未找到"}
+	// METHOD_NOT_ALLOWED 对应 405：路径存在但不支持该 HTTP 方法。
+	// Allow 头由 gin 在分发前写入，不在这里维护。
+	METHOD_NOT_ALLOWED = &ErrorCode{Status: 405, Code: 405, Msg: "不支持该请求方法"}
 
 	ERR_AUTH     = newAuthErrorCode(401, "认证失败")
 	ERR_PARAM    = NewErrorCode(1401, "参数错误")

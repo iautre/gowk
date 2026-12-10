@@ -27,11 +27,16 @@ type HttpServer struct {
 func New() *gin.Engine {
 	slog.SetDefault(Logger(slog.LevelInfo))
 	engine := gin.New()
+	// 405 要先开开关再注册 NoMethod：gin 在 NoMethod/Use 时用当时的开关值决定
+	// allNoMethod 是否装配，开关后置会让 405 落到默认的纯文本响应。
+	// 不开这个开关时，路径存在但方法不对一律返回 404，客户端无法区分
+	// "资源不存在"和"用错了方法"（RFC 9110 §15.5.6 要求回 405 + Allow）。
+	engine.HandleMethodNotAllowed = true
 	// 健康检查端点：注册在全局中间件之前，纯存活探测，所有 gowk 服务共享。
 	engine.GET("/health", healthHandler)
 	engine.Use(GlobalErrorHandler(), LogTrace(), Recover(), TransactionHandler())
 	engine.NoRoute(NotFound())
-	engine.NoMethod(NotFound())
+	engine.NoMethod(MethodNotAllowed())
 	return engine
 }
 

@@ -44,6 +44,18 @@ func NotFound() gin.HandlerFunc {
 	}
 }
 
+// MethodNotAllowed 是 Engine.HandleMethodNotAllowed 打开后命中 405 时的处理器。
+//
+// RFC 9110 §15.5.6 要求 405 必须带 Allow 头，列出该资源当前支持的方法。
+// Allow 由 gin 在分发到 NoMethod 之前写入，这里不能覆盖或清空它——只补 JSON 体，
+// 与其它接口保持同一种响应形状（{success, code, message}）。
+func MethodNotAllowed() gin.HandlerFunc {
+	return func(ctx *gin.Context) {
+		ctx.JSON(http.StatusMethodNotAllowed, METHOD_NOT_ALLOWED)
+		ctx.Abort()
+	}
+}
+
 func GlobalErrorHandler() gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		ctx.Next()
