@@ -143,9 +143,31 @@ func LoginId(ctx context.Context) int64 {
 	return v
 }
 
+// LoadToken 按 token 值读取会话，供中间件之外的鉴权路径复用（例如网关回调、
+// 消息服务反查连接身份）。key 的拼接与过期判定由具体 TokenHandler 负责，
+// 调用方不应再自行拼 Redis key。
+func LoadToken(ctx context.Context, value string) (*Token, error) {
+	if value == "" {
+		return nil, errors.New("token 为空")
+	}
+	return _defaultTokenHandler.LoadToken(ctx, value)
+}
+
+// DeleteToken 按 token 值撤销会话。登出、单点退出、撤销授权都走这里，
+// key 的拼接由具体 TokenHandler 负责。撤销一个不存在的 token 视为成功（幂等）。
+func DeleteToken(ctx context.Context, value string) error {
+	if value == "" {
+		return nil
+	}
+	return _defaultTokenHandler.DeleteToken(ctx, value)
+}
+
 type TokenHandler interface {
 	StoreToken(context.Context, string, *Token) error
 	LoadToken(context.Context, string) (*Token, error)
+	// DeleteToken 撤销一个 token。缺了它，登出只能由调用方自己拼 Redis key，
+	// 存储格式一改就会静默失效（DEL 不存在的 key 不报错）。
+	DeleteToken(context.Context, string) error
 }
 
 // defaultTokenStore 使用读写锁保护并发访问，并在 LoadToken 时检查过期。
@@ -179,6 +201,14 @@ func (d *defaultTokenStore) LoadToken(_ context.Context, key string) (*Token, er
 	return v, nil
 }
 
+// DeleteToken 从内存表移除 token，不存在时直接返回 nil（登出必须幂等）。
+func (d *defaultTokenStore) DeleteToken(_ context.Context, key string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.Token, key)
+	return nil
+}
+
 type redisTokenStore struct{}
 
 const redisTokenPrefix = "ATOKEN_TOKEN_"
@@ -201,6 +231,17 @@ func (d *redisTokenStore) LoadToken(ctx context.Context, key string) (*Token, er
 		return nil, err
 	}
 	return &token, nil
+}
+
+// DeleteToken 删除 Redis 里的 token。过期时间由 SET 时的 TTL 负责，
+// 这里只做撤销；key 不存在时 Redis 返回 0，不当作错误。
+func (d *redisTokenStore) DeleteToken(ctx context.Context, key string) error {
+	r := Redis()
+	if r == nil {
+		// 选了 Redis 存储但客户端没就绪：明确报错，避免登出静默失效。
+		return errors.New("redis 未就绪，无法撤销 token")
+	}
+	return r.Del(ctx, redisTokenPrefix+key).Err()
 }
 
 func init() {
