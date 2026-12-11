@@ -2,6 +2,7 @@ package gowk
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -64,9 +65,10 @@ func hasMigrationsFor(kind DBKind) bool {
 }
 
 type migration struct {
-	version int64
-	name    string
-	sql     string
+	version  int64
+	name     string
+	sql      string
+	checksum string // SQL 内容的 sha256 十六进制，用于检测已应用文件是否被改动
 }
 
 func loadMigrations() ([]migration, error) {
@@ -106,7 +108,12 @@ func loadMigrationsFrom(sources []migrationSource) ([]migration, error) {
 			if err != nil {
 				return nil, fmt.Errorf("read migration %q: %w", e.Name(), err)
 			}
-			all = append(all, migration{version: version, name: name, sql: string(content)})
+			all = append(all, migration{
+				version:  version,
+				name:     name,
+				sql:      string(content),
+				checksum: fmt.Sprintf("%x", sha256.Sum256(content)),
+			})
 		}
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].version < all[j].version })
@@ -185,13 +192,35 @@ func runPostgresMigrations(ctx context.Context) error {
 	}()
 
 	if _, err := conn.Exec(ctx, "CREATE TABLE IF NOT EXISTS "+migrationsTable+
-		" (version bigint PRIMARY KEY, name text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())"); err != nil {
+		" (version bigint PRIMARY KEY, name text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now(), checksum text)"); err != nil {
 		return fmt.Errorf("create migrations table: %w", err)
+	}
+	// 老库建表时没有 checksum 列，补上；IF NOT EXISTS 保证幂等。
+	if _, err := conn.Exec(ctx, "ALTER TABLE "+migrationsTable+" ADD COLUMN IF NOT EXISTS checksum text"); err != nil {
+		return fmt.Errorf("add checksum column to migrations table: %w", err)
 	}
 
 	applied, err := loadAppliedVersions(ctx, conn)
 	if err != nil {
 		return err
+	}
+	checksums, err := loadAppliedChecksums(ctx, conn)
+	if err != nil {
+		return err
+	}
+	if err := verifyNoMissingFiles(migs, applied); err != nil {
+		return err
+	}
+	backfill, err := verifyAppliedChecksums(migs, applied, checksums)
+	if err != nil {
+		return err
+	}
+	// 存量记录补写 checksum，作为此后一致性校验的基准。
+	for version, checksum := range backfill {
+		if _, err := conn.Exec(ctx,
+			"UPDATE "+migrationsTable+" SET checksum = $1 WHERE version = $2", checksum, version); err != nil {
+			return fmt.Errorf("回填迁移 checksum %04d: %w", version, err)
+		}
 	}
 
 	pending := 0
@@ -253,12 +282,39 @@ func runSQLiteMigrations(ctx context.Context) error {
 	}()
 
 	if _, err := conn.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+migrationsTable+
-		" (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')))"); err != nil {
+		" (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT, applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')))"); err != nil {
 		return fmt.Errorf("create sqlite migrations table: %w", err)
+	}
+	// SQLite 不支持 ADD COLUMN IF NOT EXISTS，先探测列是否已存在。
+	hasChecksum, err := sqliteMigrationHasChecksum(ctx, conn)
+	if err != nil {
+		return err
+	}
+	if !hasChecksum {
+		if _, err := conn.ExecContext(ctx, "ALTER TABLE "+migrationsTable+" ADD COLUMN checksum TEXT"); err != nil {
+			return fmt.Errorf("add checksum column to sqlite migrations table: %w", err)
+		}
 	}
 	applied, err := loadSQLiteAppliedVersions(ctx, conn)
 	if err != nil {
 		return err
+	}
+	checksums, err := loadSQLiteAppliedChecksums(ctx, conn)
+	if err != nil {
+		return err
+	}
+	if err := verifyNoMissingFiles(migs, applied); err != nil {
+		return err
+	}
+	backfill, err := verifyAppliedChecksums(migs, applied, checksums)
+	if err != nil {
+		return err
+	}
+	for version, checksum := range backfill {
+		if _, err := conn.ExecContext(ctx,
+			"UPDATE "+migrationsTable+" SET checksum = ? WHERE version = ?", checksum, version); err != nil {
+			return fmt.Errorf("回填 sqlite 迁移 checksum %04d: %w", version, err)
+		}
 	}
 
 	pending := 0
@@ -270,7 +326,7 @@ func runSQLiteMigrations(ctx context.Context) error {
 			return fmt.Errorf("apply sqlite migration %04d_%s: %w", m.version, m.name, err)
 		}
 		if _, err := conn.ExecContext(ctx,
-			"INSERT INTO "+migrationsTable+" (version, name) VALUES (?, ?)", m.version, m.name); err != nil {
+			"INSERT INTO "+migrationsTable+" (version, name, checksum) VALUES (?, ?, ?)", m.version, m.name, m.checksum); err != nil {
 			return err
 		}
 		pending++
@@ -305,6 +361,53 @@ func loadSQLiteAppliedVersions(ctx context.Context, conn *sql.Conn) (map[int64]b
 	return applied, rows.Err()
 }
 
+// migrationQuerier 是 *sql.Conn 与 *sql.DB 共有的查询能力，便于迁移主流程与
+// migrate-status 复用同一套 checksum 读取逻辑。
+type migrationQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// sqliteMigrationHasChecksum 探测迁移表是否已有 checksum 列。
+func sqliteMigrationHasChecksum(ctx context.Context, conn migrationQuerier) (bool, error) {
+	rows, err := conn.QueryContext(ctx, "PRAGMA table_info("+migrationsTable+")")
+	if err != nil {
+		return false, fmt.Errorf("inspect sqlite migrations table: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notnull, pk int
+		var dflt any
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == "checksum" {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+// loadSQLiteAppliedChecksums 读取 SQLite 迁移记录的 checksum，空串表示存量未登记。
+func loadSQLiteAppliedChecksums(ctx context.Context, conn migrationQuerier) (map[int64]string, error) {
+	rows, err := conn.QueryContext(ctx, "SELECT version, COALESCE(checksum, '') FROM "+migrationsTable)
+	if err != nil {
+		return nil, fmt.Errorf("query applied sqlite migration checksums: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[int64]string)
+	for rows.Next() {
+		var v int64
+		var cs string
+		if err := rows.Scan(&v, &cs); err != nil {
+			return nil, err
+		}
+		out[v] = cs
+	}
+	return out, rows.Err()
+}
+
 // applyMigration 在单个事务里执行迁移 SQL 并记录版本，任一步失败回滚。
 func applyMigration(ctx context.Context, conn *pgx.Conn, m migration) error {
 	tx, err := conn.Begin(ctx)
@@ -317,7 +420,7 @@ func applyMigration(ctx context.Context, conn *pgx.Conn, m migration) error {
 		return err
 	}
 	if _, err := tx.Exec(ctx,
-		"INSERT INTO "+migrationsTable+" (version, name) VALUES ($1, $2)", m.version, m.name); err != nil {
+		"INSERT INTO "+migrationsTable+" (version, name, checksum) VALUES ($1, $2, $3)", m.version, m.name, m.checksum); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -339,6 +442,73 @@ func loadAppliedVersions(ctx context.Context, conn *pgx.Conn) (map[int64]bool, e
 		applied[v] = true
 	}
 	return applied, rows.Err()
+}
+
+// verifyNoMissingFiles 检测"库里已应用、但磁盘上找不到对应文件"的迁移。
+// 这类情况通常是有人删除了已发布的迁移文件，会让新旧环境的表结构分叉，故 fail-fast。
+func verifyNoMissingFiles(migs []migration, applied map[int64]bool) error {
+	for version := range applied {
+		found := false
+		for _, m := range migs {
+			if m.version == version {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("迁移 %04d 已应用在库中，但磁盘上找不到对应的迁移文件；"+
+				"已发布的迁移文件不可删除，请恢复该文件", version)
+		}
+	}
+	return nil
+}
+
+// verifyAppliedChecksums 对照磁盘迁移文件校验已应用记录。
+// 规则：
+//   - 记录 checksum 为空（存量升级）→ 回填当前文件 checksum，不报错；
+//   - 记录 checksum 与文件一致 → 跳过；
+//   - 不一致 → 报错（文件被改动）。
+//
+// 返回需要回填的 version -> checksum 映射；内容不一致时返回错误（fail-fast）。
+func verifyAppliedChecksums(migs []migration, applied map[int64]bool, checksums map[int64]string) (map[int64]string, error) {
+	backfill := make(map[int64]string)
+	for _, m := range migs {
+		if !applied[m.version] {
+			continue
+		}
+		stored := checksums[m.version]
+		switch {
+		case stored == "":
+			// 存量记录（升级前写入，无 checksum）：信任当前文件，回填作为基准。
+			backfill[m.version] = m.checksum
+		case stored != m.checksum:
+			return nil, fmt.Errorf("迁移 %04d_%s.sql 内容已被修改（已应用的迁移不可改动）；"+
+				"库中 checksum=%s，当前文件=%s。请新增更高版本号的迁移，不要改动已发布文件",
+				m.version, m.name, stored[:min(12, len(stored))], m.checksum[:min(12, len(m.checksum))])
+		}
+	}
+	return backfill, nil
+}
+
+// loadAppliedChecksums 读取已应用迁移记录的 checksum。
+// value 为空串表示存量记录（升级前写入，当时还没有 checksum 列）——
+// 首次校验时回填当前文件内容作为基准，之后才做一致性比对。
+func loadAppliedChecksums(ctx context.Context, conn *pgx.Conn) (map[int64]string, error) {
+	rows, err := conn.Query(ctx, "SELECT version, COALESCE(checksum, '') FROM "+migrationsTable)
+	if err != nil {
+		return nil, fmt.Errorf("query applied migration checksums: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[int64]string)
+	for rows.Next() {
+		var v int64
+		var cs string
+		if err := rows.Scan(&v, &cs); err != nil {
+			return nil, err
+		}
+		out[v] = cs
+	}
+	return out, rows.Err()
 }
 
 // connectForMigration 建立用于迁移的独立连接，在 migrationConnectTimeout 内带重试，连不上则返回错误。
@@ -403,8 +573,12 @@ func migrationStatus(ctx context.Context) int {
 	defer conn.Close(ctx)
 
 	if _, err := conn.Exec(ctx, "CREATE TABLE IF NOT EXISTS "+migrationsTable+
-		" (version bigint PRIMARY KEY, name text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())"); err != nil {
+		" (version bigint PRIMARY KEY, name text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now(), checksum text)"); err != nil {
 		slog.Error("创建迁移表失败", "err", err)
+		return 1
+	}
+	if _, err := conn.Exec(ctx, "ALTER TABLE "+migrationsTable+" ADD COLUMN IF NOT EXISTS checksum text"); err != nil {
+		slog.Error("补充 checksum 列失败", "err", err)
 		return 1
 	}
 	applied, err := loadAppliedVersions(ctx, conn)
@@ -412,7 +586,12 @@ func migrationStatus(ctx context.Context) int {
 		slog.Error("读取已应用版本失败", "err", err)
 		return 1
 	}
-	printMigrationStatus(migs, applied)
+	checksums, err := loadAppliedChecksums(ctx, conn)
+	if err != nil {
+		slog.Error("读取迁移 checksum 失败", "err", err)
+		return 1
+	}
+	printMigrationStatus(migs, applied, checksums)
 	return 0
 }
 
@@ -432,16 +611,32 @@ func sqliteMigrationStatus(ctx context.Context) int {
 		return 1
 	}
 	if _, err := db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+migrationsTable+
-		" (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')))"); err != nil {
+		" (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT, applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')))"); err != nil {
 		slog.Error("创建 SQLite 迁移表失败", "err", err)
 		return 1
+	}
+	hasChecksum, err := sqliteMigrationHasChecksum(ctx, db)
+	if err != nil {
+		slog.Error("探测 SQLite 迁移表 checksum 列失败", "err", err)
+		return 1
+	}
+	if !hasChecksum {
+		if _, err := db.ExecContext(ctx, "ALTER TABLE "+migrationsTable+" ADD COLUMN checksum TEXT"); err != nil {
+			slog.Error("补充 SQLite checksum 列失败", "err", err)
+			return 1
+		}
 	}
 	applied, err := loadSQLiteAppliedVersionsFromDB(ctx, db)
 	if err != nil {
 		slog.Error("读取 SQLite 已应用版本失败", "err", err)
 		return 1
 	}
-	printMigrationStatus(migs, applied)
+	checksums, err := loadSQLiteAppliedChecksums(ctx, db)
+	if err != nil {
+		slog.Error("读取 SQLite 迁移 checksum 失败", "err", err)
+		return 1
+	}
+	printMigrationStatus(migs, applied, checksums)
 	return 0
 }
 
@@ -462,11 +657,19 @@ func loadSQLiteAppliedVersionsFromDB(ctx context.Context, db *sql.DB) (map[int64
 	return applied, rows.Err()
 }
 
-func printMigrationStatus(migs []migration, applied map[int64]bool) {
+func printMigrationStatus(migs []migration, applied map[int64]bool, checksums map[int64]string) {
 	for _, m := range migs {
 		state := "pending"
 		if applied[m.version] {
 			state = "applied"
+			// 三态：match=内容与记录一致；mismatch=文件被改动；unknown=存量记录尚未登记 checksum。
+			stored := checksums[m.version]
+			switch {
+			case stored == "":
+				state = "applied/unknown"
+			case stored != m.checksum:
+				state = "applied/MISMATCH"
+			}
 		}
 		slog.Info("迁移状态", "version", m.version, "name", m.name, "state", state)
 	}

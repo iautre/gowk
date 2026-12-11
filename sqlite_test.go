@@ -575,3 +575,121 @@ func TestSQLiteUnavailableErrors(t *testing.T) {
 		t.Fatal("无数据库时 Querier 应返回错误")
 	}
 }
+
+// TestSQLiteMigrationChecksumMismatch 验证已应用迁移文件内容被改动时 fail-fast。
+func TestSQLiteMigrationChecksumMismatch(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "migrate.db")
+	withGlobalSQLite(t, path)
+
+	bodyV1 := `CREATE TABLE t1 (id INTEGER PRIMARY KEY);`
+	setTestSQLiteMigrations(t, map[string]string{"0001_baseline.sql": bodyV1})
+	if err := runMigrations(ctx); err != nil {
+		t.Fatalf("首次迁移失败: %v", err)
+	}
+
+	// 版本号不变，改动 SQL 内容。
+	setTestSQLiteMigrations(t, map[string]string{"0001_baseline.sql": bodyV1 + ` CREATE TABLE injected (x INTEGER);`})
+	err := runMigrations(ctx)
+	if err == nil {
+		t.Fatal("改动已应用迁移后竟然没有报错")
+	}
+	if !strings.Contains(err.Error(), "内容已被修改") {
+		t.Errorf("错误信息未指出内容被修改: %v", err)
+	}
+}
+
+// TestSQLiteMigrationChecksumBackfill 验证存量记录（无 checksum）首次运行时回填，
+// 且之后内容被改动能被检出。
+func TestSQLiteMigrationChecksumBackfill(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "migrate.db")
+	withGlobalSQLite(t, path)
+
+	body := `CREATE TABLE t1 (id INTEGER PRIMARY KEY);`
+	setTestSQLiteMigrations(t, map[string]string{"0001_baseline.sql": body})
+	if err := runMigrations(ctx); err != nil {
+		t.Fatalf("首次迁移失败: %v", err)
+	}
+
+	db := SQLite(ctx)
+	// 抹掉 checksum，模拟升级前的存量记录。
+	if _, err := db.ExecContext(ctx, "UPDATE "+migrationsTable+" SET checksum = NULL WHERE version = 1"); err != nil {
+		t.Fatalf("清空 checksum 失败: %v", err)
+	}
+
+	// 再次运行应回填而非报错。
+	if err := runMigrations(ctx); err != nil {
+		t.Fatalf("存量回填时报错: %v", err)
+	}
+	var cs string
+	if err := db.QueryRowContext(ctx, "SELECT checksum FROM "+migrationsTable+" WHERE version = 1").Scan(&cs); err != nil {
+		t.Fatalf("读取 checksum 失败: %v", err)
+	}
+	if cs == "" {
+		t.Fatal("存量记录的 checksum 未被回填")
+	}
+	if len(cs) != 64 { // sha256 十六进制 64 位
+		t.Errorf("checksum 长度 = %d，期望 64", len(cs))
+	}
+
+	// 回填后再改内容，应被检出。
+	setTestSQLiteMigrations(t, map[string]string{"0001_baseline.sql": body + ` DROP TABLE t1;`})
+	if err := runMigrations(ctx); err == nil {
+		t.Fatal("回填后改动内容竟然没有报错")
+	}
+}
+
+// TestSQLiteMigrationChecksumNewAndIdempotent 验证新迁移写入 checksum，重复执行幂等。
+func TestSQLiteMigrationChecksumNewAndIdempotent(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "migrate.db")
+	withGlobalSQLite(t, path)
+
+	setTestSQLiteMigrations(t, map[string]string{
+		"0001_baseline.sql": `CREATE TABLE t1 (id INTEGER PRIMARY KEY);`,
+	})
+	if err := runMigrations(ctx); err != nil {
+		t.Fatalf("首次迁移失败: %v", err)
+	}
+	if err := runMigrations(ctx); err != nil {
+		t.Fatalf("重复迁移失败: %v", err)
+	}
+
+	db := SQLite(ctx)
+	var n int
+	if err := db.QueryRowContext(ctx,
+		"SELECT count(*) FROM "+migrationsTable+" WHERE version = 1 AND checksum != ''").Scan(&n); err != nil {
+		t.Fatalf("查询 checksum 记录失败: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("带 checksum 的记录数 = %d，期望 1", n)
+	}
+}
+
+// TestSQLiteMigrationFileRemoved 验证已应用的迁移文件被删除时 fail-fast。
+func TestSQLiteMigrationFileRemoved(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "migrate.db")
+	withGlobalSQLite(t, path)
+
+	setTestSQLiteMigrations(t, map[string]string{
+		"0001_baseline.sql": `CREATE TABLE t1 (id INTEGER PRIMARY KEY);`,
+		"0002_extra.sql":    `CREATE TABLE t2 (id INTEGER PRIMARY KEY);`,
+	})
+	if err := runMigrations(ctx); err != nil {
+		t.Fatalf("首次迁移失败: %v", err)
+	}
+
+	// 删掉已应用的 0002 文件，只留 0001。
+	setTestSQLiteMigrations(t, map[string]string{
+		"0001_baseline.sql": `CREATE TABLE t1 (id INTEGER PRIMARY KEY);`,
+	})
+	err := runMigrations(ctx)
+	if err == nil {
+		t.Fatal("删除已应用迁移文件后竟然没有报错")
+	}
+	if !strings.Contains(err.Error(), "找不到对应的迁移文件") {
+		t.Errorf("错误信息未指出文件缺失: %v", err)
+	}
+}
